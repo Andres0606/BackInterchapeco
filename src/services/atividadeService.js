@@ -1,4 +1,3 @@
-
 // SERVICE — Gerenciamento de atividades
 
 const {
@@ -9,6 +8,14 @@ const {
   FavoritoAtividade,
 } = require('../models');
 
+const { Op } = require('sequelize');
+
+const {
+  agoraChapeco,
+  atividadeVencida,
+} = require('../utils/datas');
+
+const { removerArquivo } = require('./fotoAtividadeService');
 // ============================================================
 // FUNÇÕES AUXILIARES
 // ============================================================
@@ -40,8 +47,6 @@ const incluirRelacionamentos = [
     ],
   },
 ];
-
-
 
 // ============================================================
 // FORMATAR ATIVIDADE
@@ -97,12 +102,12 @@ async function formatarAtividade(
 
     guardado: !!favorito,
 
+    vencida: atividadeVencida(dados.dataAtividade, dados.horaInicio),
+
     minhaAtividade:
       dados.criadorId === usuarioId,
   };
 }
-
-
 
 // ============================================================
 // LISTAR ATIVIDADES
@@ -123,8 +128,17 @@ async function listarAtividades(
     throw criarErro('Ordenação inválida.');
   }
 
+  const agora = agoraChapeco();
+
   const where = {
     ativo: true,
+    [Op.or]: [
+      { dataAtividade: { [Op.gt]: agora.data } },
+      {
+        dataAtividade: agora.data,
+        horaInicio: { [Op.gt]: agora.hora },
+      },
+    ],
   };
 
   if (categoriaId !== undefined) {
@@ -454,6 +468,10 @@ async function criarAtividade(
     true
   );
 
+  if (atividadeVencida(valores.dataAtividade, valores.horaInicio)) {
+    throw criarErro('A data e o horário da atividade devem estar no futuro.');
+  }
+
   validarCoordenadas(
     valores.latitude,
     valores.longitude
@@ -492,6 +510,17 @@ async function atualizarAtividade(
   const valores =
     await validarDados(dados);
 
+  const dataAtividade = valores.dataAtividade ?? atividade.dataAtividade;
+  const horaInicio = valores.horaInicio ?? atividade.horaInicio;
+
+  const alterouHorario =
+    dataAtividade !== atividade.dataAtividade ||
+    horaInicio !== atividade.horaInicio;
+
+  if (alterouHorario && atividadeVencida(dataAtividade, horaInicio)) {
+    throw criarErro('A data e o horário da atividade devem estar no futuro.');
+  }
+
   if (Object.keys(valores).length === 0) {
     throw criarErro(
       'Nenhum campo válido informado.'
@@ -525,75 +554,58 @@ async function atualizarAtividade(
 // EXCLUIR ATIVIDADE
 // ============================================================
 
-
-async function excluirAtividade(
-  id,
-  usuarioId
-) {
+async function excluirAtividade(id, usuarioId) {
   const sequelize = Atividade.sequelize;
+  let imagemAnterior = null;
 
-  return sequelize.transaction(
-    async (transaction) => {
+  const resultado = await sequelize.transaction(async (transaction) => {
+    if (!uuidValido(id)) {
+      throw criarErro('Identificador inválido.');
+    }
 
-      if (!uuidValido(id)) {
-        throw criarErro(
-          'Identificador inválido.'
-        );
-      }
+    const atividade = await Atividade.findOne({
+      where: { id },
+      transaction,
+      lock: transaction.LOCK.UPDATE,
+    });
 
-      const atividade =
-  await Atividade.findOne({
-    where: {
-      id,
-    },
-    transaction,
-    lock: transaction.LOCK.UPDATE,
+    if (!atividade) {
+      throw criarErro('Atividade não encontrada.', 404);
+    }
+
+    validarCriador(atividade, usuarioId);
+
+    imagemAnterior = atividade.imagemUrl;
+
+    // Excluir interesses associados
+    await InteresseAtividade.destroy({
+      where: { atividadeId: id },
+      transaction,
+    });
+
+    // Excluir favoritos associados
+    await FavoritoAtividade.destroy({
+      where: { atividadeId: id },
+      transaction,
+    });
+
+    // Excluir atividade
+    await atividade.destroy({ transaction });
+
+    return {
+      mensagem: 'Atividade excluída com sucesso.',
+    };
   });
 
-      if (!atividade) {
-        throw criarErro(
-          'Atividade não encontrada.',
-          404
-        );
-      }
+  // Remover imagem após confirmar a exclusão
+  try {
+    await removerArquivo(imagemAnterior, id);
+  } catch (erro) {
+    console.error('Erro ao remover imagem da atividade:', erro.message);
+  }
 
-      validarCriador(
-        atividade,
-        usuarioId
-      );
-
-      // Excluir os interesses associados
-
-      await InteresseAtividade.destroy({
-        where: {
-          atividadeId: id,
-        },
-        transaction,
-      });
-
-      // Excluir os favoritos associados
-
-      await FavoritoAtividade.destroy({
-        where: {
-          atividadeId: id,
-        },
-        transaction,
-      });
-
-      // Excluir definitivamente a atividade
-
-      await atividade.destroy({
-        transaction,
-      });
-
-      return {
-        mensagem:
-          'Atividade excluída com sucesso.',
-      };
-    }
-  );
+  return resultado;
 }
-
 
 module.exports = {
   listarAtividades,
